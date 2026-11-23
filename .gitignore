@@ -4,3 +4,6 @@ server/blueworld.db
 .env
 dist/
 🖥 BACKEND
+# SQLite temporary files
+/server/*.db-shm
+/server/*.db-wal
