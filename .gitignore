@@ -1,0 +1,6 @@
+node_modules/
+server/uploads/
+server/blueworld.db
+.env
+dist/
+🖥 BACKEND
