@@ -6,4 +6,4 @@ dist/
 build/
 *.db
 *.sqlite
-*.sqlite
+*.sqlite3
