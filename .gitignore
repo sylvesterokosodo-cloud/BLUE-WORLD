@@ -1,9 +1,29 @@
+
+
+# Dependencies
 node_modules/
-server/uploads/
-server/blueworld.db
+
+# Environment secrets
 .env
+.env.*
+!.env.example
+server/.env
+server/.env.*
+
+# Database files and backups
+server/*.db
+server/*.db-*
+server/*.sqlite
+server/*.sqlite-*
+BLUE-WORLD-db-backup-*/
+BLUE-WORLD-backup-*/
+
+# Uploaded files
+server/uploads/
+
+# Build output
 dist/
-🖥 BACKEND
-# SQLite temporary files
-/server/*.db-shm
-/server/*.db-wal
+client/dist/
+
+# Temporary inspection scripts
+server/inspect-*.mjs
