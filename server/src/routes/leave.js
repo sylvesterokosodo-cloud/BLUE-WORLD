@@ -6,9 +6,19 @@ import { authRequired, allow, notify } from '../auth.js';
 const r = Router();
 r.use(authRequired);
 
-const stages = ['department_head', 'hr', 'gm'];
+function getApprovalStages(employeeRole) {
+  if (employeeRole === 'dept_head') return ['hr', 'gm'];
+  if (employeeRole === 'hr') return ['gm'];
+  if (employeeRole === 'gm') return ['owner_admin'];
 
-function getStageApprovers(stage, departmentId) {
+  if (employeeRole === 'owner' || employeeRole === 'admin') {
+    return [];
+  }
+
+  return ['department_head', 'hr', 'gm'];
+}
+
+function getStageApprovers(stage, departmentId, requesterId) {
   if (stage === 'department_head') {
     const head = db.prepare(`
       SELECT u.id
@@ -23,16 +33,50 @@ function getStageApprovers(stage, departmentId) {
     return head ? [head] : [];
   }
 
-  const role = stage === 'hr' ? 'hr' : 'gm';
+  if (stage === 'hr') {
+    const approver = db.prepare(`
+      SELECT id
+      FROM users
+      WHERE role = 'hr'
+        AND status = 'active'
+      ORDER BY id
+      LIMIT 1
+    `).get();
 
-  return db.prepare(`
-    SELECT id
-    FROM users
-    WHERE role = ? AND status = 'active'
-  `).all(role);
+    return approver ? [approver] : [];
+  }
+
+  if (stage === 'gm') {
+    const approver = db.prepare(`
+      SELECT id
+      FROM users
+      WHERE role = 'gm'
+        AND status = 'active'
+      ORDER BY id
+      LIMIT 1
+    `).get();
+
+    return approver ? [approver] : [];
+  }
+
+  if (stage === 'owner_admin') {
+    const approver = db.prepare(`
+      SELECT id
+      FROM users
+      WHERE role IN ('owner', 'admin')
+        AND status = 'active'
+        AND id != ?
+      ORDER BY CASE role WHEN 'owner' THEN 0 ELSE 1 END, id
+      LIMIT 1
+    `).get(requesterId);
+
+    return approver ? [approver] : [];
+  }
+
+  return [];
 }
 
-function canReviewStage(user, stage, employeeDepartmentId) {
+function canReviewStage(user, stage, departmentId) {
   if (stage === 'department_head') {
     if (user.role !== 'dept_head') return false;
 
@@ -40,48 +84,53 @@ function canReviewStage(user, stage, employeeDepartmentId) {
       SELECT head_id
       FROM departments
       WHERE id = ?
-    `).get(employeeDepartmentId);
+    `).get(departmentId);
 
     return Boolean(
       department &&
       Number(department.head_id) === Number(user.id) &&
-      Number(user.department_id) === Number(employeeDepartmentId)
+      Number(user.department_id) === Number(departmentId)
     );
   }
 
   if (stage === 'hr') return user.role === 'hr';
   if (stage === 'gm') return user.role === 'gm';
 
+  if (stage === 'owner_admin') {
+    return ['owner', 'admin'].includes(user.role);
+  }
+
   return false;
 }
 
-function notifyStageApprovers(stage, departmentId, employeeName, leaveType, leaveId) {
-  const approvers = getStageApprovers(stage, departmentId);
-
-  const titles = {
-    department_head: 'Leave request awaiting your approval',
-    hr: 'Leave request awaiting HR review',
-    gm: 'Leave request awaiting General Manager approval'
+function stageLabel(stage) {
+  const labels = {
+    department_head: 'Department Head',
+    hr: 'HR',
+    gm: 'General Manager',
+    owner_admin: 'Owner/Admin'
   };
 
-  for (const approver of approvers) {
-    notify(
-      approver.id,
-      titles[stage],
-      `${employeeName} submitted a ${leaveType} request.`,
-      '/leave'
-    );
-  }
-
-  return approvers;
+  return labels[stage] || stage;
 }
 
-// Employee submits a leave request.
+function notifyApprover(approver, employeeName, leaveType, leaveId) {
+  notify(
+    approver.id,
+    'Leave request awaiting your approval',
+    `${employeeName}'s ${leaveType} leave request is awaiting your review.`,
+    '/leave'
+  );
+}
+
+// Submit a leave request.
 r.post('/', (req, res) => {
   const { type, start_date, end_date, reason } = req.body || {};
 
   if (!type || !start_date || !end_date) {
-    return res.status(400).json({ error: 'Missing required fields.' });
+    return res.status(400).json({
+      error: 'Leave type, start date and end date are required.'
+    });
   }
 
   if (
@@ -89,98 +138,116 @@ r.post('/', (req, res) => {
     !/^\d{4}-\d{2}-\d{2}$/.test(end_date) ||
     start_date > end_date
   ) {
-    return res.status(400).json({ error: 'Invalid leave dates.' });
+    return res.status(400).json({
+      error: 'Please enter valid leave dates.'
+    });
   }
 
   const employee = db.prepare(`
-    SELECT id, name, department_id
+    SELECT id, name, role, department_id
     FROM users
-    WHERE id = ? AND status = 'active'
+    WHERE id = ?
+      AND status = 'active'
   `).get(req.user.id);
 
   if (!employee) {
-    return res.status(400).json({ error: 'Active employee account not found.' });
+    return res.status(400).json({
+      error: 'Active employee account not found.'
+    });
   }
 
-  if (!employee.department_id) {
+  const stages = getApprovalStages(employee.role);
+
+  if (!stages.length) {
+    return res.status(400).json({
+      error: 'Owner/Admin leave requests need a separately configured higher-level approver. Self-approval is not allowed.'
+    });
+  }
+
+  const firstStage = stages[0];
+
+  if (firstStage === 'department_head' && !employee.department_id) {
     return res.status(400).json({
       error: 'You must be assigned to a department before requesting leave.'
     });
   }
 
   const approvers = getStageApprovers(
-    'department_head',
-    employee.department_id
+    firstStage,
+    employee.department_id,
+    employee.id
   );
 
   if (!approvers.length) {
     return res.status(400).json({
-      error: 'Your department does not have an active Department Head assigned.'
+      error: `No active ${stageLabel(firstStage)} approver is configured. Please contact the administrator.`
     });
   }
 
-  const createRequest = db.transaction(() => {
-    const result = db.prepare(`
-      INSERT INTO leave_requests (
-        user_id,
+  try {
+    const createRequest = db.transaction(() => {
+      const result = db.prepare(`
+        INSERT INTO leave_requests (
+          user_id,
+          type,
+          start_date,
+          end_date,
+          reason,
+          status,
+          current_stage
+        )
+        VALUES (?, ?, ?, ?, ?, 'pending', ?)
+      `).run(
+        employee.id,
         type,
         start_date,
         end_date,
-        reason,
-        status,
-        current_stage
-      )
-      VALUES (?, ?, ?, ?, ?, 'pending', 'department_head')
-    `).run(
-      employee.id,
-      type,
-      start_date,
-      end_date,
-      reason || null
-    );
-
-    const leaveId = Number(result.lastInsertRowid);
-
-    db.prepare(`
-      INSERT INTO leave_approvals (
-        leave_request_id,
-        stage,
-        approver_id,
-        decision
-      )
-      VALUES (?, 'department_head', ?, 'pending')
-    `).run(leaveId, approvers[0].id);
-
-    for (const approver of approvers) {
-      notify(
-        approver.id,
-        'New leave request',
-        `${employee.name} submitted a ${type} request (${start_date} to ${end_date}).`,
-        '/leave'
+        reason || null,
+        firstStage
       );
-    }
 
-    return leaveId;
-  });
+      const leaveId = Number(result.lastInsertRowid);
 
-  try {
+      db.prepare(`
+        INSERT INTO leave_approvals (
+          leave_request_id,
+          stage,
+          approver_id,
+          decision
+        )
+        VALUES (?, ?, ?, 'pending')
+      `).run(leaveId, firstStage, approvers[0].id);
+
+      notifyApprover(
+        approvers[0],
+        employee.name,
+        type,
+        leaveId
+      );
+
+      return leaveId;
+    });
+
     const id = createRequest();
+
     return res.status(201).json({
       id,
       status: 'pending',
-      current_stage: 'department_head',
-      message: 'Leave request submitted to your Department Head.'
+      current_stage: firstStage,
+      message: `Leave request submitted to ${stageLabel(firstStage)}.`
     });
   } catch (error) {
     console.error('Leave submission error:', error);
-    return res.status(500).json({ error: 'Could not submit leave request.' });
+
+    return res.status(500).json({
+      error: 'Could not submit leave request.'
+    });
   }
 });
 
 // List leave requests according to the user's role.
 r.get('/', (req, res) => {
   const role = req.user.role;
-
   let rows;
 
   if (['hr', 'gm', 'owner', 'admin'].includes(role)) {
@@ -208,7 +275,7 @@ r.get('/', (req, res) => {
       WHERE u.department_id = ?
          OR u.id = ?
       ORDER BY l.created_at DESC
-    `).all(req.user.department_id, req.user.id);
+    `).all(req.user.department_id || -1, req.user.id);
   } else {
     rows = db.prepare(`
       SELECT *
@@ -233,145 +300,170 @@ r.get('/', (req, res) => {
     ORDER BY a.id ASC
   `);
 
-  const result = rows.map(row => ({
+  res.json(rows.map(row => ({
     ...row,
     approvals: historyQuery.all(row.id)
-  }));
-
-  res.json(result);
+  })));
 });
 
-// Department Head -> HR -> General Manager.
-r.patch('/:id/review', allow('dept_head', 'hr', 'gm'), (req, res) => {
-  const { decision, notes } = req.body || {};
+// Review a request at its current approval stage.
+r.patch(
+  '/:id/review',
+  allow('dept_head', 'hr', 'gm', 'owner', 'admin'),
+  (req, res) => {
+    const { decision, notes } = req.body || {};
 
-  if (!['approve', 'reject'].includes(decision)) {
-    return res.status(400).json({ error: 'Invalid decision.' });
-  }
+    if (!['approve', 'reject'].includes(decision)) {
+      return res.status(400).json({
+        error: 'Select approve or reject.'
+      });
+    }
 
-  const leave = db.prepare(`
-    SELECT
-      l.*,
-      u.name AS employee,
-      u.department_id
-    FROM leave_requests l
-    JOIN users u ON u.id = l.user_id
-    WHERE l.id = ?
-  `).get(Number(req.params.id));
+    const leave = db.prepare(`
+      SELECT
+        l.*,
+        u.name AS employee,
+        u.role AS employee_role,
+        u.department_id
+      FROM leave_requests l
+      JOIN users u ON u.id = l.user_id
+      WHERE l.id = ?
+    `).get(Number(req.params.id));
 
-  if (!leave) {
-    return res.status(404).json({ error: 'Leave request not found.' });
-  }
+    if (!leave) {
+      return res.status(404).json({
+        error: 'Leave request not found.'
+      });
+    }
 
-  if (leave.status !== 'pending') {
-    return res.status(400).json({ error: 'This leave request has already been decided.' });
-  }
+    if (leave.status !== 'pending') {
+      return res.status(400).json({
+        error: 'This leave request has already been decided.'
+      });
+    }
 
-  const stage = leave.current_stage || 'department_head';
+    const stage = leave.current_stage;
 
-  if (!stages.includes(stage)) {
-    return res.status(400).json({ error: 'Invalid approval stage.' });
-  }
+    if (!stage || !getApprovalStages(leave.employee_role).includes(stage)) {
+      if (!(stage === 'owner_admin' && leave.employee_role === 'gm')) {
+        return res.status(400).json({
+          error: 'This leave request has an invalid approval stage.'
+        });
+      }
+    }
 
-  if (!canReviewStage(req.user, stage, leave.department_id)) {
-    return res.status(403).json({
-      error: 'You are not authorised to review this request at its current stage.'
-    });
-  }
+    if (!canReviewStage(req.user, stage, leave.department_id)) {
+      return res.status(403).json({
+        error: 'You are not authorised to review this request at its current stage.'
+      });
+    }
 
-  const pendingApproval = db.prepare(`
-    SELECT *
-    FROM leave_approvals
-    WHERE leave_request_id = ?
-      AND stage = ?
-      AND decision = 'pending'
-      AND approver_id = ?
-  `).get(leave.id, stage, req.user.id);
+    const pendingApproval = db.prepare(`
+      SELECT *
+      FROM leave_approvals
+      WHERE leave_request_id = ?
+        AND stage = ?
+        AND decision = 'pending'
+        AND approver_id = ?
+    `).get(leave.id, stage, req.user.id);
 
-  if (!pendingApproval) {
-    return res.status(400).json({
-      error: 'There is no pending approval assigned to you at this stage.'
-    });
-  }
+    if (!pendingApproval) {
+      return res.status(400).json({
+        error: 'This request is not currently assigned to you for approval.'
+      });
+    }
 
-  const currentIndex = stages.indexOf(stage);
-  const nextStage = stages[currentIndex + 1];
+    const stages = getApprovalStages(leave.employee_role);
+    const currentIndex = stages.indexOf(stage);
+    const nextStage = currentIndex >= 0
+      ? stages[currentIndex + 1]
+      : null;
 
-  try {
-    const review = db.transaction(() => {
-      db.prepare(`
-        UPDATE leave_approvals
-        SET decision = ?,
-            notes = ?,
-            decided_at = datetime('now')
-        WHERE id = ?
-          AND decision = 'pending'
-      `).run(decision, notes || null, pendingApproval.id);
+    try {
+      const review = db.transaction(() => {
+        db.prepare(`
+          UPDATE leave_approvals
+          SET decision = ?,
+              notes = ?,
+              decided_at = datetime('now')
+          WHERE id = ?
+            AND decision = 'pending'
+        `).run(decision, notes || null, pendingApproval.id);
 
-      if (decision === 'reject') {
+        if (decision === 'reject') {
+          db.prepare(`
+            UPDATE leave_requests
+            SET status = 'rejected',
+                reviewed_by = ?,
+                reviewed_at = datetime('now'),
+                review_notes = ?,
+                current_stage = 'rejected',
+                final_decision_by = ?,
+                final_decision_at = datetime('now')
+            WHERE id = ?
+          `).run(
+            req.user.id,
+            notes || null,
+            req.user.id,
+            leave.id
+          );
+
+          notify(
+            leave.user_id,
+            'Leave request rejected',
+            `Your ${leave.type} request (${leave.start_date} to ${leave.end_date}) was rejected at the ${stageLabel(stage)} stage.${notes ? ` Reason: ${notes}` : ''}`,
+            '/leave'
+          );
+
+          return { status: 'rejected' };
+        }
+
+        if (!nextStage) {
+          db.prepare(`
+            UPDATE leave_requests
+            SET status = 'approved',
+                reviewed_by = ?,
+                reviewed_at = datetime('now'),
+                review_notes = ?,
+                current_stage = 'approved',
+                final_decision_by = ?,
+                final_decision_at = datetime('now')
+            WHERE id = ?
+          `).run(
+            req.user.id,
+            notes || null,
+            req.user.id,
+            leave.id
+          );
+
+          notify(
+            leave.user_id,
+            'Leave request fully approved',
+            `Your ${leave.type} request (${leave.start_date} to ${leave.end_date}) has received final approval.`,
+            '/leave'
+          );
+
+          return { status: 'approved' };
+        }
+
+        const nextApprovers = getStageApprovers(
+          nextStage,
+          leave.department_id,
+          leave.user_id
+        );
+
+        if (!nextApprovers.length) {
+          throw new Error(
+            `No active ${stageLabel(nextStage)} approver is configured. The request has not been advanced.`
+          );
+        }
+
         db.prepare(`
           UPDATE leave_requests
-          SET status = 'rejected',
-              reviewed_by = ?,
-              reviewed_at = datetime('now'),
-              review_notes = ?,
-              current_stage = 'rejected',
-              final_decision_by = ?,
-              final_decision_at = datetime('now')
+          SET current_stage = ?
           WHERE id = ?
-        `).run(req.user.id, notes || null, req.user.id, leave.id);
+        `).run(nextStage, leave.id);
 
-        notify(
-          leave.user_id,
-          'Leave request rejected',
-          `Your ${leave.type} request (${leave.start_date} to ${leave.end_date}) was rejected at the ${stage.replace('_', ' ')} stage.${notes ? ` Reason: ${notes}` : ''}`,
-          '/leave'
-        );
-
-        return { status: 'rejected' };
-      }
-
-      if (!nextStage) {
-        db.prepare(`
-          UPDATE leave_requests
-          SET status = 'approved',
-              reviewed_by = ?,
-              reviewed_at = datetime('now'),
-              review_notes = ?,
-              current_stage = 'approved',
-              final_decision_by = ?,
-              final_decision_at = datetime('now')
-          WHERE id = ?
-        `).run(req.user.id, notes || null, req.user.id, leave.id);
-
-        notify(
-          leave.user_id,
-          'Leave request fully approved',
-          `Your ${leave.type} request (${leave.start_date} to ${leave.end_date}) has received final approval.`,
-          '/leave'
-        );
-
-        return { status: 'approved' };
-      }
-
-      const nextApprovers = getStageApprovers(
-        nextStage,
-        leave.department_id
-      );
-
-      if (!nextApprovers.length) {
-        throw new Error(
-          `No active ${nextStage.replace('_', ' ')} approver is available.`
-        );
-      }
-
-      db.prepare(`
-        UPDATE leave_requests
-        SET current_stage = ?
-        WHERE id = ?
-      `).run(nextStage, leave.id);
-
-      for (const approver of nextApprovers) {
         db.prepare(`
           INSERT INTO leave_approvals (
             leave_request_id,
@@ -380,38 +472,40 @@ r.patch('/:id/review', allow('dept_head', 'hr', 'gm'), (req, res) => {
             decision
           )
           VALUES (?, ?, ?, 'pending')
-        `).run(leave.id, nextStage, approver.id);
+        `).run(leave.id, nextStage, nextApprovers[0].id);
 
         notify(
-          approver.id,
+          nextApprovers[0].id,
           'Leave request awaiting your approval',
-          `${leave.employee}'s ${leave.type} leave request is ready for your review.`,
+          `${leave.employee}'s ${leave.type} leave request has been forwarded to you.`,
           '/leave'
         );
-      }
 
-      notify(
-        leave.user_id,
-        'Leave request updated',
-        `Your leave request has been approved by the ${stage.replace('_', ' ')} and forwarded to ${nextStage.replace('_', ' ')}.`,
-        '/leave'
-      );
+        notify(
+          leave.user_id,
+          'Leave request updated',
+          `Your leave request has been approved by ${stageLabel(stage)} and forwarded to ${stageLabel(nextStage)}.`,
+          '/leave'
+        );
 
-      return { status: 'pending', current_stage: nextStage };
-    });
+        return {
+          status: 'pending',
+          current_stage: nextStage
+        };
+      });
 
-    const result = review();
+      return res.json({
+        ok: true,
+        ...review()
+      });
+    } catch (error) {
+      console.error('Leave review error:', error);
 
-    return res.json({
-      ok: true,
-      ...result
-    });
-  } catch (error) {
-    console.error('Leave review error:', error);
-    return res.status(500).json({
-      error: error.message || 'Could not process leave review.'
-    });
+      return res.status(400).json({
+        error: error.message || 'Could not process leave review.'
+      });
+    }
   }
-});
+);
 
 export default r;
