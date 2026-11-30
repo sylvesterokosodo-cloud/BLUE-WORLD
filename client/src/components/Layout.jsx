@@ -38,7 +38,7 @@ const MENU = [
       { to: '/leave', label: 'Leave Management', icon: CalendarDays, roles: '*' },
       { to: '/appraisals', label: 'Performance', icon: ClipboardList, roles: '*' },
       { to: '/attendance', label: 'Attendance', icon: Clock, roles: '*' },
-      { to: '/visitors', label: 'Visitor Security', icon: Shield, roles: ['security','admin','owner','gm','hr'] },
+     { to: '/visitors', label: 'Visitor Management', icon: Shield, roles: ['security','admin','owner','gm','hr','dept_head','employee'] },
     ],
   },
   {
