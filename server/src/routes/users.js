@@ -75,14 +75,14 @@ function scheduleProbationReminders(userId, endDate) {
 
 // -----------------------------------------------------
 // EMPLOYEE DIRECTORY
-// -----------------------------------------------------
+// -----------------------------------------------------  
 
 r.get(
   '/',
   authRequired,
-  allow('owner', 'admin', 'gm', 'hr'),
+  allow('owner', 'admin', 'gm', 'hr', 'dept_head'),
   (req, res) => {
-    const rows = db.prepare(`
+    const select = `
       SELECT
         u.id,
         u.name,
@@ -104,8 +104,18 @@ r.get(
       FROM users u
       LEFT JOIN departments d ON d.id = u.department_id
       LEFT JOIN users confirmer ON confirmer.id = u.confirmed_by
-      ORDER BY u.created_at DESC
-    `).all();
+    `;
+
+    const rows = req.user.role === 'dept_head'
+      ? db.prepare(`
+          ${select}
+          WHERE u.department_id = ?
+          ORDER BY u.created_at DESC
+        `).all(req.user.department_id || -1)
+      : db.prepare(`
+          ${select}
+          ORDER BY u.created_at DESC
+        `).all();
 
     res.json(rows);
   }
